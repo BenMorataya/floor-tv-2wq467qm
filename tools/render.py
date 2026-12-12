@@ -8,9 +8,11 @@ Writes  <workdir>/out/screen-1.jpg, screen-2.jpg, screen-3.jpg  (1920x1080, the 
         <workdir>/out/status.json  {"generatedAt": ..., "renderedAt": ..., "theme": "navidad" or "",
                                     "lights": {"1": [[x, y, "#color", group], ...], ...}}
         The Roku app (1.1.0+) reads theme and lights to add falling snow and make the garland bulbs twinkle.
-        <workdir>/out/screen-1.mp4 ... screen-3.mp4  one-minute loops of the moving page (#video-N), for the Roku app 1.2.0+;
-        listed in status.json as "video": {"1": "screen-1.mp4", ...}. Needs ffmpeg; skipped with --no-video.
-Takes about 5 minutes with the videos (each screen is recorded in real time), so run it with a 10-minute timeout.
+        <workdir>/out/screen-1.mp4 ... screen-3.mp4  seamless loops of the moving page (#video-N), for the Roku app 1.2.0+;
+        listed in status.json as "video": {"1": "screen-1.mp4", ...} with their lengths in "videoSecs". Needs ffmpeg; skipped with --no-video.
+        Since Dec 7, 2026 each loop lasts as long as the page asks (window.__videoSecs, 1 to 5 minutes in half-minute steps) so the
+        scrolling band moves at reading pace (about 70 px a second) however many items it has.
+Takes about 10 minutes with the videos (each screen is recorded in real time), so run it with a 20-minute timeout.
 The page is rendered offline (no network), so nothing leaves the machine here.
 """
 import asyncio, base64, json, os, shutil, subprocess, sys, time, datetime as dt
@@ -19,7 +21,7 @@ from playwright.async_api import async_playwright
 ARGS = [a for a in sys.argv[1:] if not a.startswith('--')]
 W = os.path.abspath(ARGS[0] if ARGS else '.')
 FFMPEG = None if '--no-video' in sys.argv else shutil.which('ffmpeg')
-SECS = 60
+SECS = 60          # default loop length when the page doesn't say (window.__videoSecs)
 OUT = os.path.join(W, 'out'); os.makedirs(OUT, exist_ok=True)
 CHROME = next((p for p in ('/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser') if os.path.exists(p)), None)
 
@@ -48,13 +50,14 @@ async def main():
                 if info.get('lights'): lights[str(n)] = info['lights']
             except Exception as e:
                 errs.append('lights: ' + str(e))
-        videos = {}
+        videos, vsecs = {}, {}
         if FFMPEG:
             for n in (1, 2, 3):
                 try:
                     t = time.time()
-                    if await record(b, n, only_local): videos[str(n)] = f'screen-{n}.mp4'
-                    print(f'video {n}: {"ok" if str(n) in videos else "failed"} in {time.time() - t:.0f}s', flush=True)
+                    secs = await record(b, n, only_local)
+                    if secs: videos[str(n)] = f'screen-{n}.mp4'; vsecs[str(n)] = secs
+                    print(f'video {n}: {f"ok ({secs} s loop)" if secs else "failed"} in {time.time() - t:.0f}s', flush=True)
                 except Exception as e:
                     errs.append(f'video {n}: {e}')
         await b.close()
@@ -66,13 +69,13 @@ async def main():
         pass
     now = dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
     with open(os.path.join(OUT, 'status.json'), 'w') as f:
-        json.dump({'generatedAt': gen, 'renderedAt': now, 'theme': theme, 'lights': lights if theme else {}, 'video': videos}, f, separators=(',', ':'))
+        json.dump({'generatedAt': gen, 'renderedAt': now, 'theme': theme, 'lights': lights if theme else {}, 'video': videos, 'videoSecs': vsecs}, f, separators=(',', ':'))
     sizes = [os.path.getsize(os.path.join(OUT, f'screen-{n}.jpg')) // 1024 for n in (1, 2, 3)]
     vs = [os.path.getsize(os.path.join(OUT, v)) // 1024 for v in videos.values()]
     print(f"OK pictures {sizes} KB · videos {vs} KB · page errors {len(errs)}" + (f" · {errs[0][:120]}" if errs else ''))
 
 async def record(b, n, only_local):
-    """Record #video-n in real time for SECS seconds (Chrome screencast) and encode a seamless one-minute H.264 loop."""
+    """Record #video-n in real time (Chrome screencast) for as long as the page asks and encode a seamless H.264 loop; returns its length in seconds."""
     fdir = os.path.join(OUT, f'frames-{n}'); shutil.rmtree(fdir, ignore_errors=True); os.makedirs(fdir)
     pg = await b.new_page(viewport={'width': 1920, 'height': 1080}, device_scale_factor=1)
     await pg.route('**/*', only_local)
@@ -89,12 +92,16 @@ async def record(b, n, only_local):
     await pg.goto('about:blank')
     await cdp.send('Page.startScreencast', {'format': 'jpeg', 'quality': 88, 'maxWidth': 1920, 'maxHeight': 1080, 'everyNthFrame': 1})
     await pg.goto(f'file://{W}/index.html#video-{n}')
-    await pg.wait_for_timeout(SECS * 1000 + 1500)
+    await pg.wait_for_timeout(1500)
+    try: SECS = int(await pg.evaluate('window.__videoSecs || 0')) or 60
+    except Exception: SECS = 60
+    SECS = max(60, min(300, SECS))
+    await pg.wait_for_timeout(SECS * 1000)
     await cdp.send('Page.stopScreencast'); await pg.close()
     start = next((i for i, (_, pth) in enumerate(frames) if os.path.getsize(pth) > 60000), None)
-    if start is None: return False
+    if start is None: return 0
     t0 = frames[start][0]; sel = [(t - t0, pth) for t, pth in frames[start:] if t - t0 < SECS]
-    if len(sel) < SECS * 10: return False
+    if len(sel) < SECS * 10: return 0
     lst = os.path.join(fdir, 'list.txt')
     with open(lst, 'w') as fh:
         for i, (t, pth) in enumerate(sel):
@@ -105,6 +112,6 @@ async def record(b, n, only_local):
     r = subprocess.run([FFMPEG, '-y', '-loglevel', 'error', '-f', 'concat', '-safe', '0', '-i', lst, '-vf', 'fps=30,format=yuv420p', '-t', str(SECS), '-an',
                         '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '27', '-profile:v', 'high', '-level', '4.1', '-g', '300', '-movflags', '+faststart', out])
     shutil.rmtree(fdir, ignore_errors=True)
-    return r.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 100000
+    return SECS if (r.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 100000) else 0
 
 asyncio.run(main())
